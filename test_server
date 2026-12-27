@@ -1,0 +1,300 @@
+import io
+import json
+import os
+import random
+import tempfile
+import unittest
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from decimal import Decimal
+from unittest.mock import patch
+
+import server
+
+
+class Ledger(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        db_path = patch.object(server, "DB", Path(folder.name) / "test.sqlite")
+        db_path.start()
+        self.addCleanup(db_path.stop)
+        server.init()
+        self.db = server.connect()
+        self.addCleanup(self.db.close)
+        self.owner = self.register("owner")
+
+    def register(self, name):
+        with self.db:
+            return server.api(self.db, "register", {
+                "email": name+"@example.test", "password": "test-only-1234", "business": name
+            }, "")[1]
+
+    def call(self, action, token=None, **data):
+        with self.db:
+            return server.api(self.db, action, data, token or self.owner)[0]
+
+    def test_razor_sandbox_isolated_and_verified(self):
+        with self.assertRaisesRegex(server.Problem, "disabled"):
+            self.call("razorStart", level="Pro")
+        with patch.object(server, "RAZOR_TEST", True), patch.dict(os.environ, {
+            "RZP_TEST_KEY_ID":"rzp_live_example", "RZP_TEST_KEY_SECRET":"fake",
+            "RZP_TEST_PRO_PLAN":"plan_example"
+        }), patch("urllib.request.urlopen") as http:
+            server.init()
+            with self.assertRaisesRegex(server.Problem, "test keys"):
+                self.call("razorStart", level="Pro")
+            http.assert_not_called()
+            os.environ["RZP_TEST_KEY_ID"]="rzp_test_example"
+            config=dict(id="plan_example",period="monthly",interval=1,item=dict(amount=29900,currency="INR"))
+            sub=dict(id="sub_example",plan_id="plan_example",status="created",short_url="https://rzp.io/rzp/Example")
+            paid=dict(sub,status="active",current_end=int(server.time.time())+3600,paid_count=1)
+            http.side_effect=[io.BytesIO(json.dumps(r).encode()) for r in [
+                dict(config,item=dict(amount=1,currency="INR")),config,sub,sub,
+                dict(paid,id="sub_other"),dict(paid,paid_count=0),paid,dict(paid,status="cancelled")]]
+            with self.assertRaisesRegex(server.Problem,"price"):
+                self.call("razorStart",level="Pro")
+            for _ in range(2):
+                self.assertEqual(self.call("razorStart",level="Pro")["url"],sub["short_url"])
+            self.assertEqual(sum(c.args[0].get_method()=="POST" for c in http.call_args_list),1)
+            with self.assertRaisesRegex(server.Problem,"first"):
+                self.call("razorCheck",token=self.register("other"),subscription="sub_example")
+            with self.assertRaisesRegex(server.Problem,"verified"):
+                self.call("razorCheck")
+            self.call("razorCheck")
+            self.assertEqual(self.call("state")["plan"],"Free")
+            self.call("razorCheck",level="Business")
+            self.assertEqual(self.call("state")["plan"],"Pro")
+            self.call("razorCheck")
+            self.assertEqual(self.call("state")["plan"],"Free")
+
+    def sale(self):
+        self.call("entry", kind="sale", requestId="sale1", amount="110.21",
+                  paid="10.20", due="2027-01-01", name="Buyer")
+
+    def test_partial_payment_retry_and_overpayment(self):
+        self.sale()
+        self.sale()
+        for _ in range(2):
+            self.call("entry", kind="payment", requestId="p1", invoice=1, amount="100")
+        with self.assertRaises(server.Problem) as error:
+            self.call("entry", kind="payment", requestId="p2", invoice=1, amount="0.02")
+        self.assertEqual(str(error.exception),
+                         "The amount should not be high than the outstanding amount, Please enter it correctly")
+        rows = self.call("state")["entries"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["amount"]-rows[1]["paid"], 1)
+        self.call("entry", kind="payment", requestId="p2", invoice=1, amount="0.01")
+        sale = self.call("state")["entries"][-1]
+        self.assertEqual(sale["amount"], sale["paid"])
+
+    def test_team_invite_and_revocation(self):
+        other = self.register("other")
+        self.sale()
+        self.assertFalse(self.call("state", other)["entries"])
+        with self.assertRaises(server.Problem):
+            self.call("invite", email="other@example.test")
+        with self.db:
+            self.db.execute("UPDATE users SET plan='Business',expires=? WHERE email=?",
+                            (server.time.time()+600, "owner@example.test"))
+        self.call("invite", email="other@example.test")
+        self.call("join", other, owner="owner@example.test")
+        for record in (dict(kind="payment", invoice=1), dict(kind="sale", name="Buyer", paid="10")):
+            with self.assertRaisesRegex(server.Problem, "owner"):
+                self.call("entry", other, team="owner@example.test", requestId="member", amount="10", **record)
+        with self.assertRaisesRegex(server.Problem, "already belongs to a team"):
+            self.call("invite", email="other@example.test")
+        self.assertEqual(len(self.call("state", other, team="owner@example.test")["entries"]), 1)
+        self.call("remove", email="other@example.test")
+        with self.assertRaises(server.Problem):
+            self.call("state", other, team="owner@example.test")
+
+    def business(self):
+        with self.db:
+            self.db.execute("UPDATE users SET plan='Business',expires=?", (server.time.time()+3600,))
+
+    def test_branch_stock_gst_and_export(self):
+        with self.assertRaises(server.Problem):
+            self.call("branch",name="North")
+        self.business()
+        self.call("branch",name="North")
+        self.call("product",branch=1,name="Tea",stock="4",minimum="2")
+        sale=dict(kind="sale",name="Client",detail="=not a formula",amount="1180",paid="180",
+                  product="1",quantity="2",requestId="item",rate="18",taxMode="CGST + SGST",
+                  gstin="27ABCDE1234F1Z5",supplier="Seller",buyer="Buyer",place="Pune",hsn="0902",due="2030-02-01")
+        with self.assertRaises(server.Problem):
+            self.call("entry",**sale)
+        self.assertEqual(self.call("state")["entries"],[])
+        with self.assertRaises(server.Problem):
+            self.call("entry",branch=1,**dict(sale,gstin="wrong"))
+        self.assertEqual(self.call("state",branch=1)["products"][0]["stock"],4)
+        for _ in range(2):
+            self.call("entry",branch=1,**sale)
+        with self.assertRaises(server.Problem):
+            self.call("entry",branch=1,**dict(sale,quantity="3",requestId="excess"))
+        state=self.call("state",branch=1)
+        self.assertEqual(state["products"][0]["stock"],2)
+        entry,=state["entries"]
+        self.assertEqual(entry["tax"],18000)
+        with self.assertRaises(server.Problem):
+            self.call("entry",kind="payment",amount="1000",invoice=entry["id"],requestId="wrongshop")
+        self.call("entry",kind="payment",branch=1,amount="1000",invoice=entry["id"],requestId="pay")
+        workbook=self.call("export",branch=1,month=state["today"][:7])
+        with zipfile.ZipFile(io.BytesIO(workbook)) as book:
+            for part in book.namelist():
+                ET.fromstring(book.read(part))
+            sheet=ET.fromstring(book.read("xl/worksheets/sheet1.xml"))
+            rows=sheet.findall(".//{*}row")
+            self.assertFalse(sheet.findall(".//{*}f"))
+            self.assertEqual([float(v.text) for v in rows[-2].findall(".//{*}v")],[1180,0,1180,180,1000])
+        other=self.register("outsider")
+        with self.assertRaises(server.Problem):
+            self.call("state",other,branch=1)
+
+    def test_month_end_recurrence_and_stop(self):
+        self.business()
+        self.call("recurring",name="Rent",start="2096-01-31",amount="99.99")
+        with self.db:
+            for _ in range(2):
+                server.operations.post_due(self.db,"owner@example.test","2096-03-31")
+        state=self.call("state")
+        self.assertEqual([e["day"] for e in state["entries"]],["2096-03-31","2096-02-29","2096-01-31"])
+        self.assertEqual(state["schedules"][0]["next_day"],"2096-04-30")
+        self.call("stopRecurring",id="1")
+        self.assertEqual(self.call("state")["schedules"],[])
+        self.assertEqual(len(self.call("state")["entries"]),3)
+
+    def test_owner_verification_reference_and_consent(self):
+        args=dict(amount="20", invoice=1, verified=True, reference="ref12345")
+        with self.assertRaisesRegex(server.Problem, "Pro or Business"):
+            self.call("approve", **args)
+        self.business()
+        self.call("entry", kind="sale", name="Ravi", amount="100", paid="0", due="2099-01-01",
+                  phone="919876543210", consent="yes", requestId="a")
+        notice, = self.call("state")["notices"]
+        self.assertEqual((notice["day"], notice["status"]), ("2098-12-29","preview"))
+        with self.assertRaisesRegex(server.Problem, "Verify"):
+            self.call("approve", **dict(args, verified=False))
+        self.call("approve", **args)
+        with self.assertRaisesRegex(server.Problem, "already recorded"):
+            self.call("approve", **dict(args, reference="REF12345"))
+        self.assertIn("₹80.00", self.call("state")["notices"][0]["message"])
+        self.call("approve", **dict(args, reference="ref45678", amount="80"))
+        receipt, = self.call("state")["notices"]
+        self.assertEqual(receipt["kind"], "receipt")
+        self.assertIn("Balance ₹0.00", receipt["message"])
+        self.call("optout", invoice=1)
+        self.assertFalse(self.call("state")["notices"])
+
+    @patch.dict(os.environ, WA_OWNER="owner@example.test", WA_TOKEN="fixture", WA_PHONE_ID="123",
+                WA_GRAPH_VERSION="v22.0", WA_LIVE="yes")
+    @patch("server.messaging.urllib.request.urlopen")
+    def test_whatsapp_isolated_preview_and_live_submission(self, http):
+        self.business()
+        record=dict(kind="sale", name="Ravi", amount="100", paid="0", due="2099-01-01", phone="919876543210")
+        self.call("entry", requestId="preview", consent="yes", **record)
+        with patch.object(server, "SECURE", True):
+            self.call("entry", requestId="noConsent", **record)
+            self.call("entry", requestId="live", consent="yes", **record)
+        deliver=server.messaging.deliver_one
+        self.assertFalse(deliver(self.db, "2098-12-28"))
+        http.return_value=io.BytesIO(b'{"messages":[{"id":"accepted"}]}')
+        self.assertTrue(deliver(self.db, "2098-12-29"))
+        self.assertFalse(deliver(self.db, "2099-01-01"))
+        http.assert_called_once()
+        payload=json.loads(http.call_args.args[0].data)
+        self.assertEqual(payload["to"], record["phone"])
+        self.assertEqual(payload["template"]["name"], "ledger_reminder")
+        self.call("entry", kind="payment", amount="100", invoice=3, requestId="settle")
+        http.return_value=io.BytesIO(b'{"messages":[{"id":"accepted"}]}')
+        self.assertTrue(deliver(self.db, "2099-01-01"))
+        self.assertEqual(json.loads(http.call_args.args[0].data)["template"]["name"], "ledger_receipt")
+        self.assertFalse(deliver(self.db, "2099-01-01"))
+
+    def test_mixed_ledger_against_decimal_reference(self):
+        rng = random.Random(72)
+        sales = expenses = outstanding = Decimal(0)
+        for i in range(100):
+            amount = Decimal(rng.randint(1, 999999999999)) / 100
+            if i % 4 == 0:
+                expenses += amount
+                self.call("entry", kind="expense", requestId=f"expense{i}", amount=str(amount), name="Materials")
+                continue
+            paid = (amount / 3).quantize(Decimal("0.01"))
+            payment = (amount / 2).quantize(Decimal("0.01"))
+            self.call("entry", kind="sale", requestId=f"sale{i}", amount=str(amount), paid=str(paid),
+                      name="Repeat customer", due="2030-05-01")
+            invoice = self.call("state")["entries"][0]["id"]
+            self.call("entry", kind="payment", requestId=f"pay{i}", invoice=invoice, amount=str(payment))
+            sales += amount
+            outstanding += amount - paid - payment
+        entries = self.call("state")["entries"]
+        self.assertEqual(len(entries), 175)
+        invoices = [e for e in entries if e["kind"] == "sale"]
+        self.assertEqual(sum(e["amount"] for e in invoices), sales * 100)
+        self.assertEqual(sum(e["amount"]-e["paid"] for e in invoices), outstanding * 100)
+        self.assertEqual(sum(e["amount"] for e in entries if e["kind"] == "expense"), expenses * 100)
+
+    def test_invalid_payments_do_not_create_records(self):
+        self.sale()
+        for value in ("0", "-1", "0.001", "1e2", "", "10000000000", "100.02"):
+            with self.subTest(value=value), self.assertRaises(server.Problem):
+                self.call("entry", kind="payment", requestId="rejected", invoice=1, amount=value)
+        rows = self.call("state")["entries"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["paid"], 1020)
+
+    def test_delete_removes_payments_and_session(self):
+        self.sale()
+        self.call("entry", kind="payment", requestId="p1", invoice=1, amount="50")
+        self.call("delete")
+        with self.assertRaises(server.Problem):
+            self.call("state")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 0)
+
+    def test_trial_is_local_only_and_switching_does_not_extend_it(self):
+        with self.assertRaisesRegex(server.Problem, "local demo"):
+            self.call("trial", level="Business")
+        with patch.object(server, "TRIAL", True):
+            with self.assertRaisesRegex(server.Problem, "Choose"):
+                self.call("trial", level="Other")
+            self.call("trial", level="Pro")
+            start = self.call("state")
+            self.assertEqual(start["plan"], "Pro")
+            with patch("server.time.time", return_value=server.time.time()+3600):
+                self.call("trial", level="Business")
+                self.assertEqual(self.call("state")["trialEnd"], start["trialEnd"])
+                self.assertEqual(self.call("state")["plan"], "Business")
+            with self.assertRaisesRegex(server.Problem, "disabled"):
+                self.call("sync")
+            with self.db:
+                self.db.execute("UPDATE users SET expires=1")
+            self.assertEqual(self.call("state")["plan"], "Free")
+            with self.assertRaisesRegex(server.Problem, "ended"):
+                self.call("trial", level="Pro")
+
+    @patch.dict(os.environ, RC_SECRET="test", LOCAL_MODEL="test")
+    @patch("server.urllib.request.urlopen")
+    def test_verified_plan_and_assistant_request(self, http):
+        self.sale()
+        with self.assertRaises(server.Problem):
+            self.call("assistant", question="sales?")
+        http.assert_not_called()
+        subscription = {"subscriber": {
+            "entitlements": {"pro": {"product_identifier": "monthly", "expires_date": "2099-01-01T00:00:00Z"}},
+            "subscriptions": {"monthly": {"store": "play_store", "is_sandbox": False}}
+        }}
+        http.return_value = io.BytesIO(json.dumps(subscription).encode())
+        self.assertEqual(self.call("sync")["plan"], "Pro")
+        self.call("entry", kind="expense", name="Fuel", amount="20.01", requestId="expense1")
+        http.return_value = io.BytesIO(b'{"response":"test reply"}')
+        self.assertEqual(self.call("assistant", question="sales?")["answer"], "test reply")
+        prompt = json.loads(http.call_args.args[0].data)["prompt"]
+        self.assertIn('"sales": 11021', prompt)
+        self.assertIn('"net": 9020', prompt)
+        self.assertIn('"outstanding": 10001', prompt)
+        self.assertNotIn("Buyer", prompt)
+        http.return_value = io.BytesIO(b'{"response":""}')
+        with self.assertRaisesRegex(server.Problem, "no answer"):
+            self.call("assistant", question="sales?")
